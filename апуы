@@ -1,0 +1,485 @@
+package com.example.pulseflyvisual;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
+import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.render.RenderLayer;
+import net.minecraft.client.render.VertexConsumer;
+import net.minecraft.client.render.VertexConsumerProvider;
+import net.minecraft.client.render.WorldRenderer;
+import net.minecraft.client.util.InputUtil;
+import net.minecraft.client.util.math.MatrixStack;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.ItemEntity;
+import net.minecraft.entity.LivingEntity;
+import net.minecraft.entity.mob.MobEntity;
+import net.minecraft.entity.passive.AnimalEntity;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.entity.projectile.ProjectileEntity;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.hit.HitResult;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Box;
+import net.minecraft.util.math.MathHelper;
+import net.minecraft.util.math.Vec3d;
+import org.lwjgl.glfw.GLFW;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.Locale;
+
+public class PulseFlyVisualClient implements ClientModInitializer {
+    public static final String CATEGORY = "category.pulsefly.visual";
+
+    static final VisualConfig CONFIG = VisualConfig.load();
+    static KeyBinding PULSE_KEY;
+    static KeyBinding FLY_KEY;
+
+    @Override
+    public void onInitializeClient() {
+        PULSE_KEY = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.pulsefly.pulse",
+                InputUtil.Type.KEYSYM,
+                GLFW.GLFW_KEY_P,
+                CATEGORY
+        ));
+
+        FLY_KEY = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.pulsefly.fly",
+                InputUtil.Type.KEYSYM,
+                GLFW.GLFW_KEY_V,
+                CATEGORY
+        ));
+
+        ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            if (client.player == null) {
+                return;
+            }
+
+            while (PULSE_KEY.wasPressed()) {
+                CONFIG.pulseEnabled = !CONFIG.pulseEnabled;
+                CONFIG.save();
+            }
+
+            while (FLY_KEY.wasPressed()) {
+                CONFIG.flyEnabled = !CONFIG.flyEnabled;
+                FlyTrail.clear();
+                CONFIG.save();
+            }
+
+            FlyTrail.update(client);
+        });
+
+        WorldRenderEvents.AFTER_ENTITIES.register(PulseRenderer::render);
+        WorldRenderEvents.AFTER_TRANSLUCENT.register(FlyVisualRenderer::render);
+        HudRenderCallback.EVENT.register((drawContext, tickCounter) -> FlyHud.render(drawContext));
+    }
+}
+
+class VisualConfig {
+    public boolean pulseEnabled = true;
+    public boolean flyEnabled = true;
+
+    public double pulseRadius = 32.0;
+    public float pulseSpeed = 1.0f;
+    public int pulseColor = 0x00FFFF;
+    public boolean pulseHealthColor = false;
+
+    public boolean pulsePlayers = true;
+    public boolean pulseAnimals = true;
+    public boolean pulseMobs = true;
+    public boolean pulseItems = false;
+    public boolean pulseProjectiles = false;
+    public boolean pulseTargetBlock = true;
+
+    public int trailColor = 0x9B59FF;
+    public int trailLength = 80;
+    public float trailSize = 0.05f;
+    public boolean trailOnlyWhenFlying = true;
+    public boolean showTrail = true;
+
+    public boolean showHud = true;
+    public int hudColor = 0x00E5FF;
+
+    private static Path path() {
+        return FabricLoader.getInstance().getConfigDir().resolve("pulse_fly_visual.json");
+    }
+
+    public static VisualConfig load() {
+        try {
+            Path p = path();
+            if (Files.exists(p)) {
+                return new Gson().fromJson(Files.readString(p), VisualConfig.class);
+            }
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+        return new VisualConfig();
+    }
+
+    public void save() {
+        try {
+            Path p = path();
+            Files.createDirectories(p.getParent());
+            Files.writeString(p, new GsonBuilder().setPrettyPrinting().create().toJson(this));
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
+
+    public static float r(int hex) {
+        return ((hex >> 16) & 0xFF) / 255.0f;
+    }
+
+    public static float g(int hex) {
+        return ((hex >> 8) & 0xFF) / 255.0f;
+    }
+
+    public static float b(int hex) {
+        return (hex & 0xFF) / 255.0f;
+    }
+}
+
+class FlyTrail {
+    private static final ArrayDeque<Vec3d> POINTS = new ArrayDeque<>();
+
+    public static void update(MinecraftClient client) {
+        VisualConfig cfg = PulseFlyVisualClient.CONFIG;
+
+        if (client.player == null || !cfg.flyEnabled || !cfg.showTrail) {
+            if (!POINTS.isEmpty()) {
+                POINTS.removeFirst();
+            }
+            return;
+        }
+
+        boolean flying = client.player.getAbilities().flying || client.player.isFallFlying();
+
+        if (!flying && cfg.trailOnlyWhenFlying) {
+            if (!POINTS.isEmpty()) {
+                POINTS.removeFirst();
+            }
+            return;
+        }
+
+        Vec3d pos = client.player.getPos();
+        Vec3d last = POINTS.peekLast();
+
+        if (last != null && pos.squaredDistanceTo(last) > 4096.0) {
+            POINTS.clear();
+        }
+
+        last = POINTS.peekLast();
+
+        if (last == null || pos.squaredDistanceTo(last) > 0.0025) {
+            POINTS.addLast(pos);
+        }
+
+        while (POINTS.size() > cfg.trailLength) {
+            POINTS.removeFirst();
+        }
+    }
+
+    public static void clear() {
+        POINTS.clear();
+    }
+
+    public static ArrayDeque<Vec3d> points() {
+        return POINTS;
+    }
+
+    public static int size() {
+        return POINTS.size();
+    }
+}
+
+class PulseRenderer {
+    private static final int MAX_ENTITIES = 512;
+
+    static void render(WorldRenderContext context) {
+        VisualConfig cfg = PulseFlyVisualClient.CONFIG;
+
+        if (!cfg.pulseEnabled) {
+            return;
+        }
+
+        MinecraftClient client = MinecraftClient.getInstance();
+
+        if (client.player == null || client.world == null) {
+            return;
+        }
+
+        VertexConsumerProvider consumers = context.consumers();
+        if (consumers == null) {
+            return;
+        }
+
+        MatrixStack matrices = context.matrixStack();
+        VertexConsumer lines = consumers.getBuffer(RenderLayer.getLines());
+        Vec3d camera = context.camera().getPos();
+
+        double time = System.nanoTime() / 1_000_000_000.0;
+        double globalPulse = 0.5 + 0.5 * Math.sin(time * cfg.pulseSpeed * 2.0 * Math.PI);
+
+        int drawn = 0;
+
+        for (Entity entity : client.world.getEntities()) {
+            if (drawn >= MAX_ENTITIES) {
+                break;
+            }
+
+            if (entity == null || entity == client.player || entity.isRemoved()) {
+                continue;
+            }
+
+            if (!shouldRender(entity)) {
+                continue;
+            }
+
+            double dist = client.player.distanceTo(entity);
+            if (dist > cfg.pulseRadius) {
+                continue;
+            }
+
+            double phase = time * cfg.pulseSpeed * 2.0 * Math.PI + entity.getId() * 0.35;
+            double pulse = 0.5 + 0.5 * Math.sin(phase);
+
+            float alpha = (float) ((0.15 + 0.85 * pulse) * (1.0 - dist / cfg.pulseRadius));
+            if (alpha <= 0.02f) {
+                continue;
+            }
+
+            float r;
+            float g;
+            float b;
+
+            if (cfg.pulseHealthColor && entity instanceof LivingEntity living && living.getMaxHealth() > 0.0f) {
+                float hp = living.getHealth() / living.getMaxHealth();
+
+                if (hp < 0.0f) {
+                    hp = 0.0f;
+                }
+
+                if (hp > 1.0f) {
+                    hp = 1.0f;
+                }
+
+                r = 1.0f - hp;
+                g = hp;
+                b = 0.25f;
+            } else {
+                r = VisualConfig.r(cfg.pulseColor);
+                g = VisualConfig.g(cfg.pulseColor);
+                b = VisualConfig.b(cfg.pulseColor);
+            }
+
+            matrices.push();
+            matrices.translate(
+                    entity.getX() - camera.x,
+                    entity.getY() - camera.y,
+                    entity.getZ() - camera.z
+            );
+
+            Box localBox = entity.getBoundingBox()
+                    .offset(-entity.getX(), -entity.getY(), -entity.getZ())
+                    .expand(0.03 + 0.10 * pulse);
+
+            WorldRenderer.drawBox(matrices, lines, localBox, r, g, b, alpha);
+            matrices.pop();
+
+            drawn++;
+        }
+
+        if (cfg.pulseTargetBlock && client.crosshairTarget != null && client.crosshairTarget.getType() == HitResult.Type.BLOCK) {
+            BlockHitResult hit = (BlockHitResult) client.crosshairTarget;
+            BlockPos pos = hit.getBlockPos();
+
+            float alpha = (float) (0.20 + 0.60 * globalPulse);
+            float expand = (float) (0.02 + 0.05 * globalPulse);
+
+            matrices.push();
+            matrices.translate(
+                    pos.getX() - camera.x,
+                    pos.getY() - camera.y,
+                    pos.getZ() - camera.z
+            );
+
+            Box box = new Box(
+                    pos.getX(), pos.getY(), pos.getZ(),
+                    pos.getX() + 1, pos.getY() + 1, pos.getZ() + 1
+            )
+                    .offset(-pos.getX(), -pos.getY(), -pos.getZ())
+                    .expand(expand);
+
+            WorldRenderer.drawBox(
+                    matrices,
+                    lines,
+                    box,
+                    VisualConfig.r(cfg.pulseColor),
+                    VisualConfig.g(cfg.pulseColor),
+                    VisualConfig.b(cfg.pulseColor),
+                    alpha
+            );
+
+            matrices.pop();
+        }
+    }
+
+    private static boolean shouldRender(Entity entity) {
+        VisualConfig cfg = PulseFlyVisualClient.CONFIG;
+
+        if (entity instanceof PlayerEntity) {
+            return cfg.pulsePlayers;
+        }
+
+        if (entity instanceof AnimalEntity) {
+            return cfg.pulseAnimals;
+        }
+
+        if (entity instanceof MobEntity) {
+            return cfg.pulseMobs;
+        }
+
+        if (entity instanceof ItemEntity) {
+            return cfg.pulseItems;
+        }
+
+        if (entity instanceof ProjectileEntity) {
+            return cfg.pulseProjectiles;
+        }
+
+        return true;
+    }
+}
+
+class FlyVisualRenderer {
+    static void render(WorldRenderContext context) {
+        VisualConfig cfg = PulseFlyVisualClient.CONFIG;
+
+        if (!cfg.flyEnabled || !cfg.showTrail) {
+            return;
+        }
+
+        ArrayDeque<Vec3d> points = FlyTrail.points();
+        if (points.isEmpty()) {
+            return;
+        }
+
+        VertexConsumerProvider consumers = context.consumers();
+        if (consumers == null) {
+            return;
+        }
+
+        MatrixStack matrices = context.matrixStack();
+        VertexConsumer lines = consumers.getBuffer(RenderLayer.getLines());
+        Vec3d camera = context.camera().getPos();
+
+        float r = VisualConfig.r(cfg.trailColor);
+        float g = VisualConfig.g(cfg.trailColor);
+        float b = VisualConfig.b(cfg.trailColor);
+
+        int size = points.size();
+        int index = 0;
+
+        for (Vec3d p : points) {
+            float t = size <= 1 ? 1.0f : (float) index / (size - 1);
+            float alpha = 0.05f + 0.85f * t;
+            float s = cfg.trailSize * (0.35f + 0.65f * t);
+
+            matrices.push();
+            matrices.translate(
+                    p.x - camera.x,
+                    p.y - camera.y,
+                    p.z - camera.z
+            );
+
+            WorldRenderer.drawBox(
+                    matrices,
+                    lines,
+                    new Box(-s, -s, -s, s, s, s),
+                    r,
+                    g,
+                    b,
+                    alpha
+            );
+
+            matrices.pop();
+
+            index++;
+        }
+    }
+}
+
+class FlyHud {
+    static void render(DrawContext context) {
+        VisualConfig cfg = PulseFlyVisualClient.CONFIG;
+        MinecraftClient client = MinecraftClient.getInstance();
+
+        if (client.player == null || !cfg.flyEnabled || !cfg.showHud) {
+            return;
+        }
+
+        boolean flying = client.player.getAbilities().flying || client.player.isFallFlying();
+
+        if (!flying && cfg.trailOnlyWhenFlying) {
+            return;
+        }
+
+        Vec3d velocity = client.player.getVelocity();
+
+        double speed = Math.sqrt(
+                velocity.x * velocity.x +
+                velocity.y * velocity.y +
+                velocity.z * velocity.z
+        ) * 20.0;
+
+        double horizontal = Math.hypot(velocity.x, velocity.z) * 20.0;
+
+        String[] lines = new String[] {
+                "Fly Visual: ON",
+                String.format(Locale.ROOT, "Speed: %.1f m/s", speed),
+                String.format(Locale.ROOT, "Horizontal: %.1f m/s", horizontal),
+                String.format(Locale.ROOT, "Altitude: %.1f", client.player.getY()),
+                String.format(Locale.ROOT, "Direction: %s", direction(client.player.getYaw())),
+                String.format(Locale.ROOT, "Trail: %d", FlyTrail.size())
+        };
+
+        int y = 8;
+
+        for (String line : lines) {
+            context.drawTextWithShadow(client.textRenderer, line, 8, y, cfg.hudColor);
+            y += 10;
+        }
+    }
+
+    private static String direction(float yaw) {
+        float wrapped = MathHelper.wrapDegrees(yaw);
+
+        if (wrapped < 0.0f) {
+            wrapped += 360.0f;
+        }
+
+        int idx = (int) Math.floor((wrapped + 22.5) / 45.0) % 8;
+
+        return switch (idx) {
+            case 0 -> "S";
+            case 1 -> "SW";
+            case 2 -> "W";
+            case 3 -> "NW";
+            case 4 -> "N";
+            case 5 -> "NE";
+            case 6 -> "E";
+            default -> "SE";
+        };
+    }
+}
